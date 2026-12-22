@@ -2,6 +2,7 @@ require 'orm_proxy/active_record6'
 require 'orm_proxy/active_record4'
 require 'orm_proxy/active_record'
 require 'active_support/core_ext/string/inflections'
+require 'active_support/core_ext/hash/except'
 
 class ORMProxy
 
@@ -24,19 +25,35 @@ class ORMProxy
   end
 
   def update_db
-    record = model_klass.find_by_id(attributes['id'])
-    if record
-      record.with_lock do
-        unless skip_update?(record)
-          attributes.delete('id')
-          update_record(record, attributes)
+    retried = false
+
+    begin
+      record = model_klass.find_by_id(attributes['id'])
+
+      if record
+        record.with_lock do
+          unless skip_update?(record)
+            update_record(record, attributes.except('id'))
+            update_habtm_values(record) if habtms
+          end
+        end
+      else
+        model_klass.transaction(requires_new: true) do
+          record = create_record(model_klass, attributes)
+          update_habtm_values(record) if habtms
         end
       end
-    else
-      create_record(model_klass, attributes)
+    rescue StandardError => e
+      # A concurrent request may have inserted the record between `find_by_id`
+      # and `create_record`. Retry once to fetch the existing record, acquire
+      # a lock, and apply any newer attributes (via `updated_at`) and `habtms`
+      # instead of dropping the update.
+      if !retried && record_not_unique?(e)
+        retried = true
+        retry
+      end
+      raise
     end
-
-    update_habtm_values(record) if habtms
   end
 
   def destroy
@@ -73,6 +90,10 @@ class ORMProxy
 
   private
 
+  def record_not_unique?(error)
+    defined?(::ActiveRecord::RecordNotUnique) && error.is_a?(::ActiveRecord::RecordNotUnique)
+  end
+
   def skip_update?(record)
     record.respond_to?(:updated_at) && attributes.has_key?('updated_at') && record.updated_at > Time.parse(attributes['updated_at'])
   end
@@ -100,5 +121,4 @@ class ORMProxy
       end
     end
   end
-
 end

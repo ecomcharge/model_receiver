@@ -13,12 +13,45 @@ describe ORMProxy::ActiveRecord4 do
     context "when model class exists" do
       class Shop; end
 
+      before do
+        allow(Shop).to receive(:transaction).with(requires_new: true).and_yield
+      end
+
       context "when record doesn't exist" do
         it "adds new record" do
           expect(Shop).to receive(:find_by_id).with(1).and_return(nil)
           expect(Shop).to receive(:create!).with(attributes)
 
           proxy.update_db
+        end
+
+        context "and concurrent request creates record before create!" do
+          let(:record) { double('record') }
+          let(:record_not_unique_class) do
+            defined?(ActiveRecord::RecordNotUnique) ? ActiveRecord::RecordNotUnique : Class.new(StandardError)
+          end
+
+          before do
+            stub_const('ActiveRecord::RecordNotUnique', record_not_unique_class)
+          end
+
+          it "retries and updates existing record" do
+            expect(Shop).to receive(:find_by_id).with(1).and_return(nil, record)
+            expect(Shop).to receive(:create!).with(attributes).and_raise(ActiveRecord::RecordNotUnique.new('duplicate key'))
+            expect(record).to receive(:with_lock).and_yield
+            expect(record).to receive(:respond_to?).and_return(true)
+            expect(record).to receive(:updated_at).and_return(Time.now - 5 * 60)
+            expect(record).to receive(:update_attributes).with(attrs_for_update)
+
+            proxy.update_db
+          end
+
+          it "raises error if RecordNotUnique happens twice" do
+            expect(Shop).to receive(:find_by_id).with(1).and_return(nil, nil)
+            expect(Shop).to receive(:create!).with(attributes).twice.and_raise(ActiveRecord::RecordNotUnique.new('duplicate key'))
+
+            expect { proxy.update_db }.to raise_error(ActiveRecord::RecordNotUnique)
+          end
         end
       end
 
@@ -79,13 +112,13 @@ describe ORMProxy::ActiveRecord4 do
         let(:attributes) { { 'id' => 1, 'name' => 'test', 'updated_at' => updated_at, '_model_name' => 'NewModel' } }
 
         it "uses passed model name as model class" do
+          allow(NewModel).to receive(:transaction).with(requires_new: true).and_yield
           expect(NewModel).to receive(:find_by_id).with(1).and_return(nil)
           expect(NewModel).to receive(:create!).with(attributes)
 
           proxy.update_db
         end
       end
-
     end
   end
 
@@ -121,7 +154,5 @@ describe ORMProxy::ActiveRecord4 do
         end
       end
     end
-
   end
-
 end
